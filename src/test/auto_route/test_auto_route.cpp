@@ -1416,7 +1416,7 @@ void test_wp75_novice_auto_routing() {
                   std::string::npos);
     }
 
-    // 3. Tier-1B: Anthropic thinking.budget_tokens prefers Qwen3 NPU when installed (0 warnings),
+    // 3. Tier-1B: Anthropic thinking.budget_tokens prefers Qwen4 or Qwen3 NPU when installed (0 warnings),
     //    else keeps working with HTTP 200 + thinking_budget_ignored warning (preferring thinking-capable models).
     {
         ojson req = {{"messages", ojson::array({{{"role", "user"}, {"content", "Think carefully."}}})}};

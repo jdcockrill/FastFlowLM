@@ -62,6 +62,14 @@ public:
     bool supports_continue_final_message() const override {
         return true;
     }
+    bool supports_manual_thinking_budget() const override {
+        return true;
+    }
+    /// \note The sentence Qwen documents for Qwen3's thinking budget. Without it, the reasoning would stop mid-sentence.
+    std::string thinking_budget_close() const override {
+        return "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking "
+               "directly now." + this->chat_format.reasoning_end;
+    }
     std::string show_profile() override;
     void clear_context() override;
 

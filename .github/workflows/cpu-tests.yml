@@ -413,7 +413,8 @@ jobs:
           ctest --test-dir build-chat-tools --output-on-failure
 
   # ignore_eos (AutoModel::_sample, src/common/AutoModel/automodel.cpp): with a grammar that allows only EOS, the
-  # request's ignore_eos samples a non-EOS token and drops the constraint. Stubbed runtime, CPU only, no NPU.
+  # request's ignore_eos samples a non-EOS token and drops the constraint. The same function ends the reasoning
+  # when the thinking budget is used up. Stubbed runtime, CPU only, no NPU.
   ignore-eos:
     needs: swap-gate
     if: *not-swap-push

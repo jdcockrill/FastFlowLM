@@ -552,6 +552,9 @@ void test_generation_parameters() {
     CHECK(is_400_for(validate_generation_params(ojson{{"top_logprobs", 0}}, true), "top_logprobs"));
     CHECK(is_400_for(validate_generation_params(ojson{{"logprobs", 1}}, true), "logprobs"));
     CHECK(!validate_generation_params(ojson{{"logprobs", 1}}, false));  // not the chat field
+    for (const auto& n : {1, 4000}) CHECK(!validate_generation_params(ojson{{"thinking_token_budget", n}}, true));
+    for (const auto& v : {ojson(0), ojson(-1), ojson(1.5), ojson("1024"), ojson(true)})
+        CHECK(is_400_for(validate_generation_params(ojson{{"thinking_token_budget", v}}, true), "thinking_token_budget"));
 }
 
 void test_required_fields() {

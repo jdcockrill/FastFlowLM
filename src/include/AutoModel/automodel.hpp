@@ -29,6 +29,7 @@
 #include "prompt_reuse.hpp"
 #include "lm_config.hpp"
 #include "AutoModel/model_backend.hpp"
+#include "AutoModel/thinking_limiter.hpp"
 #include "model_request_error.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "modules/sampler.hpp"
@@ -78,6 +79,8 @@ struct chat_token_logprob {
 
 struct chat_meta_info_t {
     int thinking_budget = 0;  ///< Per turn; zero means no manual reasoning-token limit.
+    /// \brief Enforces thinking_budget. Not used by a model whose generate() enforces the budget itself (Qwen3).
+    thinking_limiter thinking;
 	int max_prefill_len;
     int prompt_tokens;        // whole prompt, cached prefix included
     int cached_prompt_tokens; // subset of prompt_tokens served from the KV cache
@@ -549,6 +552,12 @@ public:
 		return backend_ ? backend_->id() : std::string();
 	}
 	virtual bool supports_manual_thinking_budget() const { return false; }
+	/// \brief The text that ends the reasoning when the thinking budget is used up, including the closing marker
+	/// \note Empty means that the sampler enforces no budget. That is right for a model without budgets, and for
+	///       one whose generate() enforces them itself (Qwen3).
+	/// \note Do not use this for a model that replaces sampled tokens (_skip_insert_sample(), _force_token()):
+	///       thinking_limiter counts every sampled token and cannot undo one.
+	virtual std::string thinking_budget_close() const { return {}; }
 
 	/// \brief Get the current context length
 	/// \return the current context length

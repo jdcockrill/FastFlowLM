@@ -1243,7 +1243,7 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     expect(not hdr_bad.get("x-flm-route") and not hdr_bad.get("x-flm-warning"),
            f"400 error emitted route/warning header: {dict(hdr_bad.items())}")
 
-    # 4. Valid Anthropic thinking.budget_tokens on auto: 200 everywhere, x-flm-warning when non-Qwen3-NPU chosen.
+    # 4. Valid Anthropic thinking.budget_tokens on auto: 200 everywhere, x-flm-warning unless a Qwen4 or Qwen3 NPU model is chosen.
     st_tb, hdr_tb, raw_tb = raw_request(
         api, "POST", "/v1/messages",
         json.dumps({"model": "auto", "max_tokens": 2048,
@@ -1255,9 +1255,9 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     expect(st_tb == 200 and body_tb.get("model") and body_tb["model"] != "auto",
            f"/v1/messages thinking.budget_tokens auto failed: {st_tb} {body_tb}")
     chosen_tb = body_tb["model"]
-    if chosen_tb.startswith("qwen3:"):
+    if chosen_tb.startswith(("qwen3:", "qwen4:", "qwen4-dflash2:", "qwen4-lowmem")):
         expect(not hdr_tb.get("x-flm-warning"),
-               f"unexpected warning on Qwen3 NPU model {chosen_tb}: {dict(hdr_tb.items())}")
+               f"unexpected warning on {chosen_tb}, which has thinking budgets: {dict(hdr_tb.items())}")
     else:
         warn = hdr_tb.get("x-flm-warning") or ""
         expect(warn.startswith("thinking_budget_ignored:"),

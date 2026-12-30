@@ -241,6 +241,40 @@ def nested_reasoning_effort(api: Api) -> None:
 
 
 @case(tier="variant")
+def thinking_budget_closes_reasoning(api: Api) -> None:
+    """thinking_token_budget ends the reasoning early, streamed or not, and the answer follows."""
+    if not (loaded_family(api) or "").startswith("qwen4"):
+        raise Skip("requires Qwen4, the only family that accepts thinking_token_budget")
+    closing = "I have to give the solution based on the thinking directly now."
+    prompt = "Find the last three digits of 7^777. Verify them with a second method, then output only the digits."
+    body = effort_body(api, "high", thinking_token_budget=32)
+    body["messages"] = user(prompt)
+    msg = flm_api.check_message_contract(api.ok(body))
+    folded = flm_api.check_stream_contract(api.ok_stream(body), include_usage=False)
+    for label, reasoning, content in (("reply", msg.get("reasoning_content", ""), msg["content"]),
+                                      ("stream", folded.reasoning, folded.content)):
+        expect(reasoning.rstrip().endswith(closing), f"{label}: the budget did not end the reasoning: {reasoning[-200:]!r}")
+        expect(content.strip() != "", f"{label}: no answer after the budget")
+
+
+@case(tier="variant")
+def thinking_budget_invalid_is_400(api: Api) -> None:
+    """An invalid budget, or a model that does not support budgets, returns 400 without changing the loaded model."""
+    for value in (0, -1, 1.5, "1024"):
+        resp = api.post(api.body(user(PROMPT), max_tokens=16, thinking_token_budget=value))
+        expect(resp.status == 400, f"{value!r}: expected 400, got {resp.status}")
+        expect(resp.body["error"].get("param") == "thinking_token_budget", f"{value!r}: {resp.body!r}")
+    # Other models are refused before they are loaded. That includes Qwen3, which takes budgets only on /v1/messages.
+    loaded_before = loaded_models(api)
+    for model in ("gpt-oss:20b", "qwen3:4b"):
+        resp = api.post({**api.body(user(PROMPT), max_tokens=16, thinking_token_budget=1024), "model": model})
+        if resp.status != 404:
+            expect(resp.status == 400 and resp.body["error"].get("param") == "thinking_token_budget",
+                   f"{model}: expected 400 naming the field, got {resp.status} {resp.body!r}")
+            expect(loaded_models(api) == loaded_before, f"the refused {model} request changed the loaded model")
+
+
+@case(tier="variant")
 def think_switch_is_per_request(api: Api) -> None:
     """Off, on, off again: each request gets what it asked for."""
     off = api.ok(api.body(user(PROMPT), think=False, max_tokens=128))["message"]

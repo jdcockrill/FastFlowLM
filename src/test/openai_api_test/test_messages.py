@@ -246,6 +246,23 @@ def messages_invalid_image(api: Api):
                f"expected single Anthropic source path without OpenAI image_url: {msg!r}")
 
 
+@case(tier="variant")
+def messages_qwen4_budget(api: Api):
+    """When Qwen4 uses up its budget, the thinking ends with the closing sentence and an answer follows."""
+    if not api.model.startswith(("qwen4:", "qwen4-dflash2:", "qwen4-lowmem")):
+        raise flm_api.Skip("requires Qwen4 on NPU")
+    prompt = ("Fill a 4x4 grid with 1 to 16 so every row, column and both diagonals sum to 34 and the top-left "
+              "corner is 7. Verify it twice in your reasoning, then give only the grid.")
+    reply = post(api, max_tokens=1024 + 256, temperature=0, messages=[{"role": "user", "content": prompt}],
+                 thinking={"type": "enabled", "budget_tokens": 1024})
+    expect(reply.status == 200, f"budget request returned {reply.status}: {reply.body}")
+    blocks = reply.body["content"]
+    expect(blocks[0]["type"] == "thinking" and
+           blocks[0]["thinking"].rstrip().endswith("give the solution based on the thinking directly now."),
+           f"the budget did not close the thinking: {str(blocks[0])[-200:]}")
+    expect(any(b["type"] == "text" and b["text"].strip() for b in blocks[1:]), "no answer after the budget")
+
+
 @case(tier="variant", scope="once", os_reviewed=CALL_REVIEWED)
 def messages_unsupported_budget(api: Api):
     # Must refuse at ingress; this model must not be downloaded or made resident.

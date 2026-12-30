@@ -2296,7 +2296,8 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.thinking = caps.thinking;
         c.single_turn = flm::is_single_turn(info);
         c.supports_manual_thinking_budget =
-            c.thinking && family == "qwen3" && sel.backend == flm::backend::kFlmBackendId;
+            c.thinking && (family == "qwen4" || family == "qwen4-dflash2" ||
+                           (family == "qwen3" && sel.backend == flm::backend::kFlmBackendId));
         c.supports_continue_final =
             (sel.provider == flm::backend::kBuiltinProviderId)
                 ? (!c.single_turn && family != "gpt-oss" && family != "hunyuan")
@@ -2610,6 +2611,7 @@ std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& r
     static const char* const serial_only[] = {
         "tools", "tool_choice", "parallel_tool_calls", "response_format", "logprobs", "top_logprobs", "ignore_eos",
         "min_tokens", "continue_final_message", "n", "backend", "prefix", "add_generation_prompt",
+        "thinking_token_budget",
     };
     for (const char* key : serial_only) {
         const auto it = request.find(key);
@@ -2843,10 +2845,38 @@ bool family_reads_template_think(std::string_view family) {
            family == "lfm3" || family == "lfm3-dspark" || family == "bonsai-2.5";
 }
 
+/// \brief Whether a family accepts thinking_token_budget on Chat Completions
+/// \note Qwen3 is left out because its own budget code would also cut in when an answer quotes <think>.
+///       It still accepts budgets on /v1/messages.
+bool family_takes_token_budget(std::string_view family) {
+    return family == "qwen4" || family == "qwen4-dflash2";
+}
+
+/// \brief Whether a catalog model supports thinking budgets on the backend it would use
+/// \note Lets the server refuse a request without loading the model. After loading,
+///       AutoModel::supports_manual_thinking_budget() is checked too.
+bool family_takes_thinking_budget(std::string_view family, const nlohmann::json& info, const std::string& backend) {
+    if (family_takes_token_budget(family)) return true;
+    if (family != "qwen3") return false;
+    try {
+        return flm::backend::resolve_model_backend(info, backend).backend == flm::backend::kFlmBackendId;
+    } catch (const std::runtime_error&) {
+        return false;   // backend unavailable with this selection
+    }
+}
+
+constexpr const char* kThinkingBudgetUnsupported = "manual thinking budgets require the Qwen4 or Qwen3 NPU backend";
+constexpr const char* kTokenBudgetUnsupported = "thinking_token_budget requires Qwen4 on the NPU";
+
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
                            std::string& error_message, std::string& error_param) {
     const std::string family = info.contains("details") && info["details"].is_object()
         ? info["details"].value("family", std::string()) : std::string();
+    if (has_value(request, "thinking_token_budget") && !family_takes_token_budget(family)) {
+        error_message = kTokenBudgetUnsupported;
+        error_param = "thinking_token_budget";
+        return false;
+    }
     const bool is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
     const bool is_gpt_oss = (family == "gpt-oss");
     const bool is_hy_memory = (family == "hy-memory");
@@ -3113,7 +3143,7 @@ bool RestHandler::evaluate_auto_route(
 
     // Validate catalog-determinable reasoning and chat_template_kwargs compatibility before calling d3 or loading.
     if (has_value(request, "reasoning_effort") || has_value(request, "reasoning") ||
-        has_value(request, "chat_template_kwargs")) {
+        has_value(request, "chat_template_kwargs") || has_value(request, "thinking_token_budget")) {
         std::vector<flm::route::Candidate> compatible;
         std::vector<std::shared_ptr<DiagnosticFrontend>> compatible_diags;
         std::string last_err, last_param;
@@ -3997,6 +4027,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         bool stream = value_or(request, "stream", false);
         const auto budget = output_budget(request);
         const int length_limit = budget.value_or(4096);
+        // /v1/messages passes its budget in as an argument; Chat Completions sends thinking_token_budget (Qwen4 only)
+        const bool token_budget = thinking_budget <= 0 && has_value(request, "thinking_token_budget");
+        if (token_budget) thinking_budget = request.at("thinking_token_budget").get<int>();
+        const std::string budget_param = token_budget ? "thinking_token_budget" : "thinking.budget_tokens";
+        const char* const budget_unsupported = token_budget ? kTokenBudgetUnsupported : kThinkingBudgetUnsupported;
         json tools = value_or(request, "tools", json::array());
 
         // tool_choice, parallel_tool_calls and response_format become a decoding constraint
@@ -4047,17 +4082,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_hy_memory = (family == "hy-memory");
             pre_is_muse = (family == "muse-glimmer1.5" || family == "muse-glimmer1.5-dflash2");
             pre_reads_template_think = family_reads_template_think(family);
-            if (thinking_budget > 0) {
-                bool supported = false;
-                if (family == "qwen3") {
-                    try {
-                        supported = flm::backend::resolve_model_backend(info, backend).backend == flm::backend::kFlmBackendId;
-                    } catch (const std::runtime_error&) { /* backend unavailable with this selection */ }
-                }
-                if (!supported) {
-                    bad_request("manual thinking budgets require the Qwen3 NPU backend", "thinking.budget_tokens");
-                    return;
-                }
+            if (thinking_budget > 0 && !(token_budget ? family_takes_token_budget(family)
+                                                      : family_takes_thinking_budget(family, info, backend))) {
+                bad_request(budget_unsupported, budget_param);
+                return;
             }
         }
         std::optional<std::string> resolved_effort;
@@ -4184,8 +4212,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
 
-        if (thinking_budget > 0 && !auto_chat_engine->supports_manual_thinking_budget()) {
-            bad_request("manual thinking budgets require the Qwen3 NPU backend", "thinking.budget_tokens");
+        if (thinking_budget > 0 && (!auto_chat_engine->supports_manual_thinking_budget() ||
+                                    (token_budget && dynamic_cast<Qwen4*>(auto_chat_engine.get()) == nullptr))) {
+            bad_request(budget_unsupported, budget_param);
             return;
         }
         // Recheck against the loaded frontend in case a pull changed the selected catalog entry.
@@ -4805,8 +4834,8 @@ std::optional<std::string> RestHandler::backend_lacking(const std::string& model
 ///      Which conversations run as one batch is the model's to decide (BatchChatModel::generate_batch).
 ///@note A backend feature (BackendFeature::kChatBatch): a model whose backend was registered without it
 ///      is refused with HTTP 400 before it is loaded, so such a request loads and unloads nothing.
-///      Not streamed, and without tools, response_format, logprobs, continue_final_message, ignore_eos
-///      or min_tokens: the request is refused when it asks for one.
+///      Not streamed, and without tools, response_format, logprobs, continue_final_message, ignore_eos,
+///      min_tokens or thinking_token_budget: the request is refused when it asks for one.
 ///@param request the request, in the Chat Completions shape but for `batch_messages`
 ///@param send_response sends the one body of the response
 ///@param cancellation_token set when the client goes away
@@ -4839,7 +4868,7 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
                    !(v.is_array() && v.empty());
         };
         for (const char* key : {"messages", "stream", "tools", "tool_choice", "response_format", "logprobs",
-                                "continue_final_message", "ignore_eos", "min_tokens"}) {
+                                "continue_final_message", "ignore_eos", "min_tokens", "thinking_token_budget"}) {
             if (asked(key)) {
                 bad_request(std::string("'") + key + "' cannot be combined with 'batch_messages'", key);
                 return;

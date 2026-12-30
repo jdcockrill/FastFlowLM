@@ -849,7 +849,7 @@ flm run qwen4:35b-a3b
 /set r-eff low
 ```
 
-`/set r-eff` takes `none` (no thinking), `low`, `medium` (= `high`), `high` and `xhigh`; `/think` switches thinking off and back on. In server mode, send `"reasoning_effort"` (`none`, `low`, `medium`, `high` or `xhigh`) or the template's own `"chat_template_kwargs": {"reasoning_effort": "off"}` (`off`, `low`, `high`, `xhigh`) with the request.
+`/set r-eff` takes `none` (no thinking), `low`, `medium` (= `high`), `high` and `xhigh`; `/think` switches thinking off and back on. In server mode, send `"reasoning_effort"` (`none`, `low`, `medium`, `high` or `xhigh`) or the template's own `"chat_template_kwargs": {"reasoning_effort": "off"}` (`off`, `low`, `high`, `xhigh`) with the request. To stop the thinking after 2000 tokens, send `"thinking_token_budget": 2000`. The thinking also counts towards `max_tokens` (4096 by default). See [Turning Thinking On and Off](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off).
 
 ▶️ Image Resize Options
 

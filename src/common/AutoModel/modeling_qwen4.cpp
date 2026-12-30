@@ -235,13 +235,16 @@ std::string Qwen4::generate(chat_meta_info_t& meta_info, int length_limit, std::
     // decoding (output, logprobs) on the same build
     const char* no_spec = std::getenv("FLM_DISABLE_SPECULATION");
     const bool disabled = no_spec != nullptr && no_spec[0] != '\0' && std::strcmp(no_spec, "0") != 0;
-    if (engine == nullptr || disabled || !engine->supports_speculation()) {
-        return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
+    const bool speculate = engine != nullptr && !disabled && engine->supports_speculation();
+    std::string result = speculate ? this->_speculative_generate(meta_info, length_limit, os, is_cancelled)
+                                   : this->_shared_generate(meta_info, length_limit, os, is_cancelled);
+    if (meta_info.thinking_budget > 0) {
+        header_print("FLM", "Thinking tokens: " + std::to_string(meta_info.thinking.used()) + "/" +
+                            std::to_string(meta_info.thinking_budget));
     }
-    std::string result = this->_speculative_generate(meta_info, length_limit, os, is_cancelled);
     // A drafter that drafts badly costs only speed (verify overrides every rejected draft), so say how it did.
     // Counted since the session started (clear_context()).
-    if (engine->speculation_cycles() > 0) {
+    if (speculate && engine->speculation_cycles() > 0) {
         if (!this->log_raw_output) std::cout << std::endl;
         header_print("FLM", engine->speculation_stats() + ".");
     }
@@ -256,11 +259,12 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
     assert(this->last_token != -1);
     stop_reason_t reason = EOT_DETECTED;
 
-    // Who picks each verify row's token. A greedy request without penalties or a constraint takes the row's argmax,
-    // which the engine finds itself. Every other request has every row picked by _sample_row(), so it gets _sample()'s
-    // constraint mask, the EOS mask of ignore_eos / min_tokens, the penalties and the seeded draw. The draft is a
-    // fixed token (a one-hot q), so keeping it when the draw lands on it and committing the draw otherwise is
-    // speculative sampling: every committed token is distributed as plain decoding would draw it.
+    // Who picks each verify row's token. A greedy request without penalties, a constraint or a thinking budget takes the
+    // row's argmax, which the engine finds itself. Every other request has every row picked by _sample_row(), so it gets
+    // _sample()'s constraint mask, the thinking budget, the EOS mask of ignore_eos / min_tokens, the penalties and the
+    // seeded draw. The draft is a fixed token (a one-hot q), so keeping it when the draw lands on it
+    // and committing the draw otherwise is speculative sampling: every committed token is distributed as plain
+    // decoding would draw it.
     // The sampler's rule: a temperature below 1e-6 is greedy (sampler_temp_apply).
     const bool greedy = this->sampler->top_k == 1 || this->sampler->temperature < 1e-6f;
     const bool penalties = this->sampler->rep_penalty != 1.0f || this->sampler->freq_penalty != 0.0f ||
@@ -271,7 +275,7 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
         qwen4_moe_npu* engine = nullptr;
         ~chooser_guard() { if (this->engine) this->engine->set_speculation_chooser({}); }
     } guard;
-    if (!greedy || penalties || meta_info.constraint) {
+    if (!greedy || penalties || meta_info.constraint || meta_info.thinking_budget > 0) {
         // The engine asks rows in order and stops asking after the first token that differs from its draft or is a
         // stop token, so the chooser sees exactly the committed tokens. An exception out of _sample_row() goes
         // through the engine, which cuts the whole block back before rethrowing it. The constraint is read on every
@@ -279,7 +283,7 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
         engine->set_speculation_chooser([this, &meta_info, &chosen, greedy, penalties](int row_idx, const float* row,
                                                                                          int vocab) {
             int token = 0;
-            if (greedy && !penalties && !meta_info.constraint) {
+            if (greedy && !penalties && !meta_info.constraint && meta_info.thinking_budget <= 0) {
                 for (int i = 1; i < vocab; i++) if (row[i] > row[token]) token = i;
             } else {
                 token = this->_sample_row(row, vocab, meta_info, row_idx, greedy && !penalties);
@@ -370,7 +374,9 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
         // Without a chooser the rows are the engine's raw argmax, past _sample()'s EOS mask: while ignore_eos /
         // min_tokens forbids an EOS, such a request decodes one token at a time.
         const bool eos_suppressed = meta_info.ignore_eos || meta_info.generated_tokens < meta_info.min_tokens;
-        if (spec_enabled && tokens_left > 1 && (guard.engine != nullptr || !eos_suppressed)) {
+        // The draft model would not guess the closing text, so drafting pauses while it is written.
+        const bool closing = meta_info.thinking.forced() >= 0;
+        if (spec_enabled && !closing && tokens_left > 1 && (guard.engine != nullptr || !eos_suppressed)) {
             this->profiler_list[DECODING_TIME].start();
             chosen.clear();
             std::vector<int> accepted = engine->speculate(last_sampled_token, std::min(SPEC_MAX_DRAFT, tokens_left - 1));

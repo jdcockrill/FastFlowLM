@@ -2,7 +2,8 @@
 /// \brief Grammar that allows only EOS, with ignore_eos set, must sample a
 ///        non-EOS token and drop the constraint; a speculative verify row
 ///        (_sample_row) masks EOS the same way, counting min_tokens from the
-///        rows committed before it. No NPU.
+///        rows committed before it. A used-up thinking budget ends the reasoning
+///        on both paths, and never writes into a tool argument. No NPU.
 #include "AutoModel/automodel.hpp"
 #include "chat/chat_grammar.hpp"
 #include "chat/decode_constraint.hpp"
@@ -71,6 +72,18 @@ public:
     std::string apply_chat_template(nlohmann::ordered_json&, nlohmann::ordered_json, bool) override {
         return {};
     }
+    std::string thinking_budget_close() const override { return this->close; }
+    std::vector<int> encode_text(const std::string&) override { return {6, 7}; }
+
+    /// \brief Starts a turn whose prompt ends with tail
+    void begin_turn(chat_meta_info_t& meta, const std::string& tail) {
+        this->chat_format = chat_format_make(chat_format_kind::QWEN_XML, true);
+        meta.continue_final_message = true;   // uses the tail as plain text, so no tokenizer is needed
+        this->continued_turn_ = tail;
+        this->_begin_turn(meta, {});
+    }
+
+    std::string close = "close";
 
     int sample(buffer<bf16>& logits, chat_meta_info_t& meta, int vocab, int eos) {
         sampler_config config;
@@ -381,6 +394,152 @@ void check_rows() {
     }
 }
 
+/// \brief Which tokens come out when a thinking budget runs out; the closing text is tokens 6 and 7
+void check_thinking_budget() {
+    constexpr int kVocab = 16;
+    constexpr int kEos = 5;
+    constexpr int kText = 1;
+    const std::vector<int> close{6, 7};
+    sample_probe model;
+    model.use_sampling(kVocab, kEos);
+    std::vector<float> logits(kVocab, -40.0f);
+    logits[kText] = 40.0f;
+    const auto reply = [&](chat_meta_info_t& meta, int count) {
+        std::vector<int> tokens;
+        for (int i = 0; i < count; ++i) tokens.push_back(model.row(logits, meta, i, i % 2 == 0));
+        return tokens;
+    };
+    const auto check = [](bool ok, const char* what) {
+        if (!ok) {
+            std::printf("FAIL: thinking budget: %s\n", what);
+            failures++;
+        }
+    };
+
+    chat_meta_info_t meta;
+    meta.thinking.start(2, close);
+    check(reply(meta, 6) == std::vector<int>{kText, kText, 6, 7, kText, kText} && meta.thinking.used() == 2,
+          "the closing text did not come exactly once, after the second token");
+    chat_meta_info_t unlimited;
+    unlimited.thinking.start(0, close);
+    check(reply(unlimited, 4) == std::vector<int>(4, kText), "a reply without a budget was cut off");
+
+    // if the grammar forbids the closing text, the grammar wins
+    chat_meta_info_t call;
+    auto grammar = std::make_shared<set_constraint>(kVocab, std::vector<int>{kText});
+    call.constraint = grammar;
+    call.thinking.start(2, close);
+    check(reply(call, 4) == std::vector<int>(4, kText), "the closing text broke the grammar");
+    call.constraint = std::make_shared<set_constraint>(kVocab, std::vector<int>{kText, 6, 7});
+    check(reply(call, 3) == std::vector<int>{6, 7, kText}, "the closing text did not come when the grammar allowed it");
+
+    // plain decoding: forced tokens are in the output and the logprobs, like any other token
+    chat_meta_info_t plain;
+    plain.logprobs_top_n = 0;
+    plain.thinking.start(1, close);
+    buffer<bf16> row(static_cast<size_t>(kVocab));
+    for (int i = 0; i < kVocab; ++i) row[static_cast<size_t>(i)] = i == kText ? 10.0f : 0.0f;
+    std::vector<int> tokens;
+    for (int i = 0; i < 4; ++i) tokens.push_back(model.sample(row, plain, kVocab, kEos));
+    check(tokens == std::vector<int>{kText, 6, 7, kText} && plain.logprobs.size() == 4 && plain.logprobs[1].token_id == 6,
+          "_sample() did not end the reasoning, or left the closing text out of the logprobs");
+
+    // only a turn that starts in a reasoning block is limited, and only if the model has a closing text
+    const auto started = [&](int budget, const std::string& tail) {
+        chat_meta_info_t turn;
+        turn.thinking_budget = budget;
+        model.begin_turn(turn, tail);
+        return reply(turn, 5) == std::vector<int>{kText, kText, 6, 7, kText};
+    };
+    check(started(2, "<think>") && started(2, "<think>so far"), "a turn that starts in reasoning was not limited");
+    check(!started(2, "<think></think>") && !started(2, "The answer") && !started(0, "<think>"),
+          "a turn without reasoning or a budget was limited");
+    model.close.clear();
+    check(!started(2, "<think>"), "a model without a closing text was limited");
+}
+
+/// \brief A tool argument may mention <think>, whether or not the budget ran out before the call
+void check_thinking_budget_tool_call() {
+    using json = nlohmann::ordered_json;
+    constexpr int kVocab = 131;
+    constexpr int kEos = 130;
+    const std::vector<std::string> markers{"<think>", "</think>", "<tool_call>", "</tool_call>"};   // ids from 126
+    json vocab_json = json::object();
+    for (int c = 1; c < 126; ++c) vocab_json[std::string(1, static_cast<char>(c))] = c;
+    json added = json::array();
+    for (size_t i = 0; i < markers.size(); ++i) {
+        vocab_json[markers[i]] = 126 + i;
+        added.push_back({{"id", 126 + i}, {"content", markers[i]}});
+    }
+    vocab_json["<eos>"] = kEos;
+    json tokenizer = {{"model", {{"type", "BPE"}, {"vocab", vocab_json}}},
+                      {"decoder", {{"type", "Fuse"}}},
+                      {"added_tokens", added}};
+    const auto path = std::filesystem::temp_directory_path() /
+        ("flm_budget_tokenizer_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    struct cleanup {
+        std::filesystem::path path;
+        ~cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup_file{path};
+    std::ofstream file(path);
+    file << tokenizer.dump();
+    file.close();
+    if (!file) {
+        throw std::runtime_error("could not write budget test tokenizer");
+    }
+
+    const auto format = chat_format_make(chat_format_kind::QWEN_XML, true);
+    chat_vocab vocab;
+    vocab.size = kVocab;
+    vocab.tokenizer_json = path.string();
+    vocab.stop_tokens = {kEos};
+    vocab.encode = [&markers](const std::string& text) {
+        std::vector<int> ids;
+        for (size_t pos = 0; pos < text.size();) {
+            size_t marker = 0;
+            while (marker < markers.size() && text.compare(pos, markers[marker].size(), markers[marker]) != 0) marker++;
+            const bool found = marker < markers.size();
+            ids.push_back(found ? 126 + static_cast<int>(marker) : static_cast<unsigned char>(text[pos]));
+            pos += found ? markers[marker].size() : 1;
+        }
+        return ids;
+    };
+    json tools = json::parse(R"([{"type":"function","function":{"name":"write","parameters":
+        {"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}}])");
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::AUTO;
+    request.allow_reasoning = true;
+    chat_grammar_engine grammar(vocab, format);
+
+    const std::vector<int> close = vocab.encode("STOP</think>");
+    const std::vector<int> call = vocab.encode("\n\n<tool_call>\n<function=write>\n<parameter=content>\n"
+                                               "a <think> tag, then more text\n</parameter>\n</function>\n</tool_call>");
+    for (const int budget : {2, 12}) {
+        chat_meta_info_t meta;
+        meta.constraint = grammar.make(format, request);
+        if (!meta.constraint) throw std::runtime_error("budget tool grammar was not created");
+        meta.constraint->start("<think>");
+        meta.thinking.start(budget, close);
+        // the model reasons for two tokens, so with a budget of 12 it ends the reasoning itself
+        std::vector<int> expected = vocab.encode("ab");
+        const std::vector<int> end = budget == 2 ? close : vocab.encode("</think>");
+        expected.insert(expected.end(), end.begin(), end.end());
+        expected.insert(expected.end(), call.begin(), call.end());
+        sample_probe model;
+        std::vector<int> tokens;
+        for (const int wanted : expected) {
+            buffer<bf16> row(static_cast<size_t>(kVocab));
+            for (int i = 0; i < kVocab; ++i) row[static_cast<size_t>(i)] = i == wanted ? 10.0f : 0.0f;
+            tokens.push_back(model.sample(row, meta, kVocab, kEos));
+        }
+        if (tokens != expected) {
+            std::printf("FAIL: thinking budget %d: the closing text was written into a tool argument\n", budget);
+            failures++;
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +580,8 @@ int main() {
     check_rows();
     check_draft_rows();
     check_gemma_tool_draft();
+    check_thinking_budget();
+    check_thinking_budget_tool_call();
 
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

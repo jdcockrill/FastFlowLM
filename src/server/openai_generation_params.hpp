@@ -34,6 +34,8 @@ inline std::optional<json> validate_generation_params(const json& request, bool 
         else if ((key == "stream" || key == "think" || key == "ignore_eos" || key == "conversational_mode" ||
                   (chat && key == "logprobs")) && !v.is_boolean()) why = "must be a boolean";
         else if ((key == "model" || key == "backend" || key == "reasoning_effort") && !v.is_string()) why = "must be a string";
+        else if (chat && key == "thinking_token_budget" && !integer(v, 1, max_int))
+            why = "must be a positive 32-bit integer";
         else if (key == "min_tokens" && !integer(v, 0, max_int)) why = "must be a non-negative 32-bit integer";
         else if (key == "image-max-tokens" && !integer(v, (std::numeric_limits<int>::min)(), max_int)) why = "must be a 32-bit integer";
         else if (key == "repeat_last_n" && (!v.is_number_integer() || (!v.is_number_unsigned() && v.get<int64_t>() < -1)))

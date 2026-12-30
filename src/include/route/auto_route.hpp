@@ -198,7 +198,7 @@ struct Candidate {
     bool single_turn = false;        ///< catalog label includes "single-turn"
     bool supports_continue_final = true;  ///< false for built-in gpt-oss and single-turn models
     bool supports_logprobs = true;        ///< from warm renderer when resident, else true
-    bool supports_manual_thinking_budget = false;  ///< true only for Qwen3 native NPU (flm)
+    bool supports_manual_thinking_budget = false;  ///< true only for Qwen4 and Qwen3 native NPU (flm)
     long long context_length = 0;
     long long max_output_tokens = 0; ///< 0 = bounded by context_length - prompt
     bool installed = false;          ///< locally Ready on disk

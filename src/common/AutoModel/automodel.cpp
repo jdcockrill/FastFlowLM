@@ -988,6 +988,15 @@ void AutoModel::_begin_turn(chat_meta_info_t& meta_info, const std::vector<int>&
     // prompt, are the client's text: nothing is banned there.
     meta_info.reasoning_closed = !meta_info.preserve_prompt_tokens() &&
                                  chat_format_reasoning_closed(this->chat_format, meta_info.prompt_tail);
+    if (meta_info.thinking_budget > 0) {
+        const std::string close = this->thinking_budget_close();
+        const std::string& open = this->chat_format.reasoning_start;
+        const bool in_thinking = !open.empty() && open == chat_format_prefill(this->chat_format, meta_info.prompt_tail,
+                                                                              meta_info.continue_final_message, false);
+        if (in_thinking && !close.empty()) {
+            meta_info.thinking.start(meta_info.thinking_budget, this->encode_text(close));
+        }
+    }
     if (meta_info.constraint) {
         // a grammar that lets a continued message stop inside a call is a tool grammar,
         // so it starts inside that call; a token ban ignores the prefill
@@ -1037,6 +1046,18 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
                               sample_logprobs_t* raw) {
     decode_constraint* constraint = meta_info.constraint.get();
     bool masked = constraint != nullptr && constraint->fill_mask(this->constraint_mask_);
+    auto allowed = [this](size_t i) {
+        return i / 32 < this->constraint_mask_.size() && ((this->constraint_mask_[i / 32] >> (i % 32)) & 1u);
+    };
+    // The thinking budget is used up: allow only the next token of the closing text, unless the
+    // grammar forbids it.
+    const int close = meta_info.thinking.forced();
+    if (close >= 0 && static_cast<size_t>(close) < n && (!masked || allowed(static_cast<size_t>(close)))) {
+        this->constraint_mask_.assign((n + 31) / 32, 0u);
+        this->constraint_mask_[close / 32] |= 1u << (close % 32);
+        masked = true;
+        no_eos = false;
+    }
     // ignore_eos / min_tokens: take the EOS ids out of the allowed set
     if (no_eos) {
         const size_t words = (n + 31) / 32;
@@ -1098,9 +1119,6 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
     this->sampler->penalties_paused = constraint != nullptr && constraint->penalty_free();
     int token = draw(masked ? &this->constraint_mask_ : nullptr, raw);
     this->sampler->penalties_paused = false;
-    auto allowed = [this](size_t i) {
-        return i / 32 < this->constraint_mask_.size() && ((this->constraint_mask_[i / 32] >> (i % 32)) & 1u);
-    };
     if (masked && (token < 0 || !allowed(static_cast<size_t>(token)))) {
         // Only happens when the logits themselves are broken (NaN everywhere
         // makes the argmax land on 0): stay inside the grammar regardless.
@@ -1130,6 +1148,7 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
     if (constraint != nullptr) {
         constraint->accept(token);
     }
+    meta_info.thinking.accept(token);
     return token;
 }
 

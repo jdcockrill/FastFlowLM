@@ -869,7 +869,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         }
     }
 
-    // Tier-1B: Anthropic thinking.budget_tokens prefers Qwen3 NPU when installed; otherwise keeps
+    // Tier-1B: Anthropic thinking.budget_tokens prefers Qwen4 or Qwen3 NPU when installed; otherwise keeps
     // working (preferring thinking-capable models) so a 1-model install never 400/404s.
     if (!eligible.empty() && signals.needs_manual_thinking_budget) {
         std::vector<Candidate> budget_supported;
